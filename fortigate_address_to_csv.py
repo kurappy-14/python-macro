@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FortiGate のフルコンフィグから IPv4 アドレスオブジェクトを CSV に出力する。"""
+"""FortiGate のフルコンフィグから IPv4 アドレスまたはアドレスグループを CSV に出力する。"""
 
 import argparse
 import csv
@@ -9,8 +9,10 @@ import tempfile
 from pathlib import Path
 
 
-ADDRESS_SECTION = "firewall address"
-FIRST_COLUMNS = ("vdom", "name", "type", "subnet", "start-ip", "end-ip", "fqdn", "comment")
+FIRST_COLUMNS = {
+    "address": ("vdom", "name", "type", "subnet", "start-ip", "end-ip", "fqdn", "comment"),
+    "addrgrp": ("vdom", "name", "type", "member", "comment"),
+}
 COMMAND = re.compile(r"^\s*(config|edit|next|end|set)(?=\s|$)")
 # 引用符内の空白・改行・エスケープを含む FortiOS の引数を読み取る。
 TOKEN = re.compile(
@@ -55,24 +57,24 @@ def decode_token(token):
     return ESCAPED.sub(r"\1", token)
 
 
-def read_addresses(lines):
+def read_objects(lines, target_section):
     stack = []
     rows = []
-    address_depth = None
+    section_depth = None
     found_section = False
     row = None
     for command, arguments, line_number in read_commands(lines):
         if command == "config":
             section = " ".join(map(decode_token, arguments))
             stack.append(("config", section))
-            if section == ADDRESS_SECTION and address_depth is None:
-                address_depth = len(stack)
+            if section == target_section and section_depth is None:
+                section_depth = len(stack)
                 found_section = True
         elif command == "edit":
             if len(arguments) != 1:
                 raise ValueError(f"{line_number} 行目の edit に名前が1つ必要です。")
             name = decode_token(arguments[0])
-            if len(stack) == address_depth:
+            if len(stack) == section_depth:
                 vdom = next(
                     (
                         entry[1]
@@ -90,7 +92,7 @@ def read_addresses(lines):
             field = decode_token(field)
             # tagging などの入れ子も、親セクションと edit 名を含む列にする。
             path = ""
-            for kind, name in stack[address_depth + 1:]:
+            for kind, name in stack[section_depth + 1:]:
                 if kind == "config":
                     path += f"{name}."
                 else:
@@ -102,23 +104,23 @@ def read_addresses(lines):
             expected = "edit" if command == "next" else "config"
             if not stack or stack[-1][0] != expected:
                 raise ValueError(f"{line_number} 行目の {command} に対応する開始行がありません。")
-            if address_depth is not None:
-                if command == "next" and len(stack) == address_depth + 1:
+            if section_depth is not None:
+                if command == "next" and len(stack) == section_depth + 1:
                     rows.append(row)
                     row = None
-                elif command == "end" and len(stack) == address_depth:
-                    address_depth = None
+                elif command == "end" and len(stack) == section_depth:
+                    section_depth = None
             stack.pop()
 
-    if address_depth is not None:
-        raise ValueError("config firewall address を閉じる end が見つかりません。")
+    if section_depth is not None:
+        raise ValueError(f"config {target_section} を閉じる end が見つかりません。")
     if not found_section:
-        raise ValueError("config firewall address が見つかりません。")
+        raise ValueError(f"config {target_section} が見つかりません。")
     return rows
 
 
-def write_csv(output, rows):
-    columns = dict.fromkeys(FIRST_COLUMNS)
+def write_csv(output, rows, first_columns):
+    columns = dict.fromkeys(first_columns)
     for row in rows:
         columns.update(dict.fromkeys(row))
 
@@ -141,17 +143,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path, help="入力するフルコンフィグのパス")
     parser.add_argument("-o", "--output", type=Path, help="出力する CSV のパス")
+    parser.add_argument(
+        "--section", choices=FIRST_COLUMNS, default="address",
+        help="抽出する config firewall セクション（既定: address）",
+    )
     parser.add_argument("--encoding", default="utf-8-sig", help="入力の文字コード（既定: UTF-8）")
     args = parser.parse_args()
-    output = args.output or args.config.with_name(f"{args.config.stem}_firewall_address.csv")
+    output = args.output or args.config.with_name(f"{args.config.stem}_firewall_{args.section}.csv")
     try:
         if output.resolve() == args.config.resolve() or (
             output.exists() and output.samefile(args.config)
         ):
             raise ValueError("入力と出力には異なるファイルを指定してください。")
         with args.config.open(encoding=args.encoding) as stream:
-            rows = read_addresses(stream)
-        write_csv(output, rows)
+            rows = read_objects(stream, f"firewall {args.section}")
+        write_csv(output, rows, FIRST_COLUMNS[args.section])
     except (OSError, ValueError, LookupError) as error:
         parser.exit(1, f"エラー: {error}\n")
     print(f"{len(rows)} 件を出力しました: {output}")
