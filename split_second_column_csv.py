@@ -3,15 +3,48 @@
 
 import argparse
 import csv
+import re
 import tempfile
 from itertools import chain
 from pathlib import Path
 
 
+QUOTED_VALUES = r'"[^"]*"(?:[ \t]+"[^"]*")+'
+RAW_SECOND_COLUMN = re.compile(
+    r'(?P<prefix>(?:"(?:[^"\r\n]|"")*"|[^",\r\n]*),)[ \t]*'
+    r'(?P<values>"[^"\r\n]*"(?:[ \t]+"[^"\r\n]*")+)[ \t]*(?=[,\r\n]|\Z)'
+)
+
+
+def read_rows(input_stream):
+    line_number = 0
+    for first_line in input_stream:
+        match = RAW_SECOND_COLUMN.match(first_line)
+        if match:
+            # 個別に引用された値を、CSVとして有効な1つのフィールドに直す。
+            escaped = match["values"].replace('"', '""')
+            first_line = f'{match["prefix"]}"{escaped}"{first_line[match.end():]}'
+
+        reader = csv.reader(chain([first_line], input_stream), strict=True)
+        row = next(reader)
+        line_number += reader.line_num
+        if row:
+            yield line_number, row
+
+
+def split_values(field):
+    if re.fullmatch(QUOTED_VALUES, field.strip(" \t")):
+        return re.findall(r'"([^"]*)"', field)
+    # CSV内の "" は csv.reader が1文字の " に復元する。
+    # 復元後に引用符で挟まれた空白は、区切りの一部として扱う。
+    return re.split(r'"[ \t]+"|"', field)
+
+
 def split_second_column(source, output, encoding, has_header):
     with source.open(encoding=encoding, newline="") as input_stream:
-        reader = csv.reader(input_stream, strict=True)
-        first_row = next((row for row in reader if row), [])
+        reader = read_rows(input_stream)
+        first_record = next(reader, (0, []))
+        _, first_row = first_record
         column_count = len(first_row)
         if column_count < 2:
             raise ValueError("入力CSVには2列以上必要です。")
@@ -19,16 +52,13 @@ def split_second_column(source, output, encoding, has_header):
         header = first_row if has_header else None
         rows = []
         split_width = 1
-        data_rows = reader if has_header else chain([first_row], reader)
-        for row in data_rows:
-            if not row:
-                continue
+        data_rows = reader if has_header else chain([first_record], reader)
+        for line_number, row in data_rows:
             if len(row) != column_count:
                 raise ValueError(
-                    f"{reader.line_num} 行目: 列数が最初の行と一致しません。"
+                    f"{line_number} 行目: 列数が最初の行と一致しません。"
                 )
-            # CSV内の "" は csv.reader が1文字の " に復元する。
-            values = row[1].split('"')
+            values = split_values(row[1])
             rows.append((row, values))
             split_width = max(split_width, len(values))
 
