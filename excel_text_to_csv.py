@@ -3,6 +3,7 @@
 
 import argparse
 import csv
+import re
 import tempfile
 from pathlib import Path
 
@@ -10,6 +11,11 @@ from pathlib import Path
 def format_cell(value):
     if "\n" not in value:
         return value
+
+    # Excelがセル全体を引用している場合は、元のセル値に戻す。
+    quoted_cell = re.fullmatch(r'"((?:[^"]|"")*)"', value)
+    if quoted_cell is not None:
+        value = quoted_cell[1].replace('""', '"')
 
     parts = (part.replace('"', '""') for part in value.split("\n"))
     return " ".join(f'"{part}"' for part in parts)
