@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FortiGate のフルコンフィグから IPv4 アドレスまたはアドレスグループを CSV に出力する。"""
+"""FortiGate のフルコンフィグからアドレス、アドレスグループ、ポリシーを CSV に出力する。"""
 
 import argparse
 import csv
@@ -12,6 +12,10 @@ from pathlib import Path
 FIRST_COLUMNS = {
     "address": ("vdom", "name", "type", "subnet", "start-ip", "end-ip", "fqdn", "comment"),
     "addrgrp": ("vdom", "name", "type", "member", "comment"),
+    "policy": (
+        "vdom", "policyid", "name", "status", "srcintf", "dstintf", "srcaddr",
+        "dstaddr", "action", "schedule", "service", "nat", "logtraffic", "comments",
+    ),
 }
 COMMAND = re.compile(r"^\s*(config|edit|next|end|set)(?=\s|$)")
 # 引用符内の空白・改行・エスケープを含む FortiOS の引数を読み取る。
@@ -57,7 +61,7 @@ def decode_token(token):
     return ESCAPED.sub(r"\1", token)
 
 
-def read_objects(lines, target_section):
+def read_objects(lines, target_section, edit_column="name"):
     stack = []
     rows = []
     section_depth = None
@@ -72,8 +76,8 @@ def read_objects(lines, target_section):
                 found_section = True
         elif command == "edit":
             if len(arguments) != 1:
-                raise ValueError(f"{line_number} 行目の edit に名前が1つ必要です。")
-            name = decode_token(arguments[0])
+                raise ValueError(f"{line_number} 行目の edit に名前または ID が1つ必要です。")
+            edit_key = decode_token(arguments[0])
             if len(stack) == section_depth:
                 vdom = next(
                     (
@@ -83,8 +87,8 @@ def read_objects(lines, target_section):
                     ),
                     "",
                 )
-                row = {"vdom": vdom, "name": name}
-            stack.append(("edit", name))
+                row = {"vdom": vdom, edit_column: edit_key}
+            stack.append(("edit", edit_key))
         elif command == "set" and row is not None:
             if not arguments:
                 raise ValueError(f"{line_number} 行目の set に項目名が必要です。")
@@ -97,7 +101,7 @@ def read_objects(lines, target_section):
                     path += f"{name}."
                 else:
                     path = path.removesuffix(".") + f"[{json.dumps(name, ensure_ascii=False)}]."
-            if not path and field in ("vdom", "name"):
+            if not path and field in ("vdom", edit_column):
                 path = "set."
             row[path + field] = decode_token(values[0]) if len(values) == 1 else " ".join(values)
         elif command in ("next", "end"):
@@ -150,13 +154,14 @@ def main():
     parser.add_argument("--encoding", default="utf-8-sig", help="入力の文字コード（既定: UTF-8）")
     args = parser.parse_args()
     output = args.output or args.config.with_name(f"{args.config.stem}_firewall_{args.section}.csv")
+    edit_column = "policyid" if args.section == "policy" else "name"
     try:
         if output.resolve() == args.config.resolve() or (
             output.exists() and output.samefile(args.config)
         ):
             raise ValueError("入力と出力には異なるファイルを指定してください。")
         with args.config.open(encoding=args.encoding) as stream:
-            rows = read_objects(stream, f"firewall {args.section}")
+            rows = read_objects(stream, f"firewall {args.section}", edit_column)
         write_csv(output, rows, FIRST_COLUMNS[args.section])
     except (OSError, ValueError, LookupError) as error:
         parser.exit(1, f"エラー: {error}\n")
